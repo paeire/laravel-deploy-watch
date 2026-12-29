@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-29
+
 ### Added
 
 - Queue workers and Horizon workers report the version they loaded, without changes to the
@@ -17,4 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   It can require a version, wait, expect a number of workers per queue and print JSON.
 - `deploy-watch:prune` deletes old deployments.
 - Custom checks and custom version resolvers.
-- Support for Laravel 12 and 13 with MySQL, PostgreSQL and SQLite.
+- Support for Laravel 12.18 or later and Laravel 13 with MySQL, PostgreSQL and SQLite.
+
+[Unreleased]: https://github.com/paeire/laravel-deploy-watch/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/paeire/laravel-deploy-watch/releases/tag/v0.1.0

@@ -34,9 +34,7 @@ final class Text
 
     public static function server(?string $value): ?string
     {
-        $value = self::line($value, self::SERVER);
-
-        return $value === null ? null : Str::lower($value);
+        return self::line(Str::lower((string) $value), self::SERVER);
     }
 
     public static function url(?string $value): ?string

@@ -7,6 +7,7 @@ use Illuminate\Database\Query\Builder;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Str;
 use Paeire\LaravelDeployWatch\Contracts\Clock;
+use Paeire\LaravelDeployWatch\Support\Text;
 
 class Store
 {
@@ -115,20 +116,15 @@ class Store
 
     public function prune(int $before): int
     {
-        $keep = [
-            ...$this->newestPerServer($this->serverDeployments()),
-            ...$this->newestPerServer($this->serverDeployments()
-                ->where('deployments.restarts_workers', true)
-                ->whereNotNull('servers.restart_requested_at')),
-        ];
+        $keep = $this->deploymentsInUse();
         $deleted = 0;
 
         $this->deployments()
             ->where('app', $this->identity->app)
             ->where('environment', $this->identity->environment)
             ->where('started_at', '<', $before)
-            ->whereNotIn('id', $keep)
             ->pluck('id')
+            ->reject(fn (string $id) => isset($keep[$id]))
             ->chunk(500)
             ->each(function (Collection $ids) use (&$deleted) {
                 $this->servers()->whereIn('deployment_id', $ids)->delete();
@@ -177,7 +173,8 @@ class Store
 
     public function processes(): Collection
     {
-        return $this->ownProcesses()->orderBy('server')->orderBy('name')->orderBy('started_at')->orderBy('id')->get();
+        return $this->ownProcesses()->orderBy('server')->orderBy('name')->orderBy('started_at')->orderBy('id')->get()
+            ->map($this->cleaned(...));
     }
 
     private function recentDeployments(Builder $query, int $limit): Collection
@@ -186,16 +183,57 @@ class Store
             ->orderByDesc('servers.started_at')
             ->orderByDesc('servers.id')
             ->limit($limit)
-            ->get(['servers.*', 'deployments.version', 'deployments.restarts_workers', 'deployments.rolls_back_id']);
+            ->get(['servers.*', 'deployments.version', 'deployments.restarts_workers', 'deployments.rolls_back_id'])
+            ->map($this->cleaned(...));
     }
 
-    private function newestPerServer(Builder $query): Collection
+    private function deploymentsInUse(): array
     {
-        $newest = $query->groupBy('servers.server')->selectRaw('max(servers.id) as id')->pluck('id');
+        $candidates = [];
+        $settled = [];
 
-        return $newest->chunk(500)->flatMap(
-            fn (Collection $ids) => $this->servers()->whereIn('id', $ids)->pluck('deployment_id')
-        );
+        $rows = $this->serverDeployments()
+            ->orderByDesc('servers.started_at')
+            ->orderByDesc('servers.id')
+            ->select(['servers.deployment_id', 'servers.server', 'servers.restart_requested_at', 'deployments.restarts_workers'])
+            ->cursor();
+
+        foreach ($rows as $row) {
+            if (isset($settled[$row->server])) {
+                continue;
+            }
+
+            $candidates[$row->server][] = $row->deployment_id;
+
+            if ($row->restarts_workers && $row->restart_requested_at !== null) {
+                $settled[$row->server] = true;
+            }
+        }
+
+        $keep = [];
+
+        foreach ($candidates as $server => $ids) {
+            $keep += array_fill_keys(isset($settled[$server]) ? $ids : [$ids[0]], true);
+        }
+
+        return $keep;
+    }
+
+    private function cleaned(object $row): object
+    {
+        foreach (['server', 'connection', 'version', 'failed_step'] as $column) {
+            if (isset($row->{$column})) {
+                $row->{$column} = Text::line($row->{$column});
+            }
+        }
+
+        $row->server ??= '';
+
+        if (property_exists($row, 'name')) {
+            $row->name = Text::line($row->name, Text::NAME) ?? '';
+        }
+
+        return $row;
     }
 
     private function joinDeployment(string $key, array $values): string

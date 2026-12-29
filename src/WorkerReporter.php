@@ -10,6 +10,7 @@ use Illuminate\Support\Str;
 use Paeire\LaravelDeployWatch\Contracts\ResolvesVersion;
 use Paeire\LaravelDeployWatch\Support\RestartSignal;
 use Paeire\LaravelDeployWatch\Support\Text;
+use Paeire\LaravelDeployWatch\Support\WriteLimit;
 use Throwable;
 
 class WorkerReporter
@@ -30,7 +31,9 @@ class WorkerReporter
 
     private int $attemptedAt = 0;
 
-    private int $troubles = 0;
+    private int $failures = 0;
+
+    private bool $isSlow = false;
 
     private int $timeout = 0;
 
@@ -40,7 +43,9 @@ class WorkerReporter
         private readonly RestartSignal $signal,
         private readonly Identity $identity,
         private readonly string $laravel,
+        private readonly WriteLimit $limit,
         private readonly int $heartbeat,
+        private readonly int $silentAfter,
         private readonly int $forgetAfter,
     ) {}
 
@@ -50,7 +55,9 @@ class WorkerReporter
             $this->id = (string) Str::uuid7();
             $this->registered = false;
             $this->offset = 0;
-            $this->troubles = 0;
+            $this->failures = 0;
+            $this->isSlow = false;
+            $signal = $this->signal->read();
             $this->timeout = (int) $event->workerOptions->timeout;
             $this->process = [
                 'server' => $this->identity->server,
@@ -64,8 +71,9 @@ class WorkerReporter
                     'pid' => getmypid() ?: null,
                     'php' => PHP_VERSION,
                     'laravel' => $this->laravel,
-                    'boot_signal' => $this->signal->read(),
+                    'boot_signal' => $signal,
                 ], JSON_INVALID_UTF8_SUBSTITUTE | JSON_THROW_ON_ERROR),
+                'restart_signal' => $signal,
                 'started_at' => $this->now(),
                 'busy_since' => null,
                 'busy_timeout' => null,
@@ -84,9 +92,10 @@ class WorkerReporter
         $elapsed = $this->clock() - $this->attemptedAt;
         $wasBusy = $this->process['busy_since'] !== null;
 
-        if ($elapsed >= $this->pause() || ($this->troubles === 0 && $wasBusy && $elapsed >= self::WRITE_INTERVAL)) {
+        if ($elapsed >= $this->pause() || ($this->failures === 0 && ! $this->isSlow && $wasBusy && $elapsed >= self::WRITE_INTERVAL)) {
             $this->process['busy_since'] = null;
             $this->process['busy_timeout'] = null;
+            $this->process['restart_signal'] = $this->signal->read();
             $this->report();
         }
     }
@@ -108,9 +117,14 @@ class WorkerReporter
         $this->process['busy_since'] ??= $this->now();
         $this->process['busy_timeout'] = $timeout;
 
-        if ($this->troubles === 0 || $this->clock() - $this->attemptedAt >= $this->pause()) {
+        if ($this->failures === 0 || $this->clock() - $this->attemptedAt >= $this->pause()) {
             $this->report();
         }
+    }
+
+    public function timedOut(): void
+    {
+        $this->id = null;
     }
 
     public function stopping(): void
@@ -122,39 +136,44 @@ class WorkerReporter
         $id = $this->id;
         $this->id = null;
 
-        if ($this->troubles > 0) {
+        if ($this->failures > 0) {
             return;
         }
 
-        $this->quietly(fn () => $this->store->forgetProcess($id));
+        $this->quietly(fn () => $this->limit->run(fn () => $this->store->forgetProcess($id)));
     }
 
     private function report(): void
     {
         $startedAt = hrtime(true);
 
-        $succeeded = $this->quietly(function () {
+        $succeeded = $this->quietly(fn () => $this->limit->run(function () {
             if (! $this->registered) {
                 $this->register();
             }
 
             $this->store->saveProcess((string) $this->id, [
                 ...$this->process,
-                'restart_signal' => $this->signal->read(),
                 'seen_at' => $this->now(),
             ]);
-        });
+        }));
 
-        $isSlow = (hrtime(true) - $startedAt) / 1e9 > self::SLOW_WRITE_SECONDS;
-        $this->troubles = $succeeded && ! $isSlow ? 0 : $this->troubles + 1;
+        $this->registered = $this->registered || $succeeded;
+
+        $this->isSlow = (hrtime(true) - $startedAt) / 1e9 > self::SLOW_WRITE_SECONDS;
+        $this->failures = $succeeded ? 0 : $this->failures + 1;
         $this->attemptedAt = $this->clock();
     }
 
     private function pause(): int
     {
-        return $this->troubles === 0
-            ? $this->heartbeat
-            : max($this->heartbeat, min(self::LONGEST_PAUSE, $this->heartbeat * 2 ** min($this->troubles, 10)));
+        if ($this->failures > 0) {
+            return max($this->heartbeat, min(self::LONGEST_PAUSE, $this->heartbeat * 2 ** min($this->failures, 10)));
+        }
+
+        return $this->isSlow
+            ? max($this->heartbeat, min(2 * $this->heartbeat, intdiv($this->silentAfter, 2)))
+            : $this->heartbeat;
     }
 
     private function timeoutOf(JobPopped $event): ?int
@@ -184,7 +203,6 @@ class WorkerReporter
             $this->store->forgetPredecessors($this->identity->server, $host, $pid);
         }
 
-        $this->registered = true;
     }
 
     private function version(): ?string

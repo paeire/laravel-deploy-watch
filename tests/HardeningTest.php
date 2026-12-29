@@ -2,8 +2,10 @@
 
 namespace Paeire\LaravelDeployWatch\Tests;
 
+use Illuminate\Database\Events\QueryExecuted;
 use Illuminate\Queue\Events\JobPopped;
 use Illuminate\Queue\Events\JobProcessing;
+use Illuminate\Queue\Events\JobTimedOut;
 use Illuminate\Queue\Events\WorkerStarting;
 use Illuminate\Queue\Events\WorkerStopping;
 use Illuminate\Queue\Jobs\SyncJob;
@@ -13,11 +15,12 @@ use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Str;
 use Paeire\LaravelDeployWatch\Console\CheckCommand;
-use Paeire\LaravelDeployWatch\Contracts\Clock;
 use Paeire\LaravelDeployWatch\Identity;
+use Paeire\LaravelDeployWatch\Support\WriteLimit;
 use Paeire\LaravelDeployWatch\WorkerReporter;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\RequiresPhpExtension;
+use RuntimeException;
 
 class HardeningTest extends TestCase
 {
@@ -173,17 +176,108 @@ class HardeningTest extends TestCase
         $this->assertSame([30, 90, 210], $attempts);
     }
 
-    public function test_a_slow_write_makes_the_worker_wait_longer(): void
+    public function test_a_healthy_worker_with_slow_writes_is_never_silent(): void
     {
-        $this->app->bind(Clock::class, SlowClock::class);
-        $this->onServer('web-1');
+        $this->deploy('v1');
+        $this->requestRestart();
+        $this->finish();
         $worker = $this->startWorker();
-        DB::enableQueryLog();
+        $writes = 0;
+        $states = [];
+        DB::listen(function (QueryExecuted $query) use (&$writes) {
+            if (str_starts_with($query->sql, 'insert into') && str_contains($query->sql, 'deploy_watch_processes')) {
+                $writes++;
+                usleep(1_050_000);
+            }
+        });
+
+        foreach (range(1, 6) as $ignored) {
+            $this->travel(15)->seconds();
+            $this->loop($worker);
+            array_push($states, ...$this->states($this->report()));
+        }
+
+        $this->assertSame(['current'], array_values(array_unique($states)));
+        $this->assertSame(3, $writes);
+    }
+
+    public function test_the_restart_signal_is_not_read_while_a_job_is_reserved(): void
+    {
+        $worker = $this->startWorker();
+        cache()->forever('illuminate:queue:restart', 12345);
         $this->work($worker);
+        $this->assertNull(DB::table('deploy_watch_processes')->value('restart_signal'));
+
         $this->travel(20)->seconds();
         $this->loop($worker);
+        $this->assertSame(12345, (int) DB::table('deploy_watch_processes')->value('restart_signal'));
+    }
 
-        $this->assertSame([], DB::getQueryLog());
+    public function test_the_write_limit_is_restored(): void
+    {
+        DB::commit();
+        $settings = fn () => match (DB::getDriverName()) {
+            'pgsql' => (array) DB::selectOne("select current_setting('lock_timeout') as a, current_setting('statement_timeout') as b"),
+            'sqlite' => (array) DB::selectOne('pragma busy_timeout'),
+            default => (array) DB::selectOne('select @@session.innodb_lock_wait_timeout as a, @@session.lock_wait_timeout as b'),
+        };
+        $before = $settings();
+        $during = null;
+        $limit = new WriteLimit(DB::connection(), 2);
+
+        try {
+            $limit->run(function () use ($settings, &$during) {
+                $during = $settings();
+
+                throw new RuntimeException('failure');
+            });
+        } catch (RuntimeException) {
+            $this->assertNotSame($before, $during);
+        }
+
+        $this->assertSame($before, $settings());
+    }
+
+    public function test_the_deployment_of_another_server_is_not_enough(): void
+    {
+        $this->onServer('web-2');
+        $this->deploy('v2');
+        $this->requestRestart();
+        $this->finish();
+        $this->onServer('web-1');
+        $this->startWorker();
+
+        $this->assertSame(['unexpected_deployment'], $this->codes($this->report(['version' => 'v2'])));
+    }
+
+    public function test_values_already_stored_are_cleaned_before_they_are_printed(): void
+    {
+        $this->deploy('v1');
+        $this->requestRestart();
+        $this->startWorker();
+        DB::table('deploy_watch_processes')->update(['version' => "v1\e[2J\nX", 'name' => "q\e[31m"]);
+        DB::table('deploy_watch_deployments')->update(['version' => "v9\e]0;x\x07"]);
+        Artisan::call('deploy-watch:check');
+
+        $this->assertDoesNotMatchRegularExpression('/[\e\x07]/', Artisan::output());
+    }
+
+    public function test_pruning_keeps_the_deployments_after_the_last_restart(): void
+    {
+        foreach (['v0' => [], 'v1' => [], 'v2' => ['--no-restart' => true], 'v3' => ['--no-restart' => true]] as $version => $options) {
+            $this->deploy($version, $options);
+            $this->requestRestart();
+            $this->finish();
+            $this->travel(1)->days();
+        }
+
+        $this->release('v2');
+        $this->startWorker();
+        $this->travel(3)->seconds();
+        $this->artisan('deploy-watch:prune', ['--days' => 1])->assertSuccessful();
+
+        $this->assertSame(['v1', 'v2', 'v3'], DB::table('deploy_watch_deployments')->orderBy('version')->pluck('version')->all());
+        $this->assertSame(['current'], $this->states($this->report()));
     }
 
     public function test_a_worker_in_trouble_does_not_write_when_it_stops(): void
@@ -196,6 +290,49 @@ class HardeningTest extends TestCase
         event(new WorkerStopping);
 
         $this->assertSame(1, DB::table('deploy_watch_processes')->count());
+    }
+
+    public function test_a_worker_stopped_by_the_time_limit_does_not_write(): void
+    {
+        $this->deploy('v1');
+        $this->requestRestart();
+        $this->work($this->startWorker(), timeout: 120);
+        DB::enableQueryLog();
+
+        event(new JobTimedOut('redis', new SyncJob($this->app, '{}', 'redis', 'default')));
+        event(new WorkerStopping(1));
+
+        $this->assertSame([], DB::getQueryLog());
+        $this->travel(2)->hours();
+        $this->assertSame(['silent'], $this->states($this->report()));
+    }
+
+    #[RequiresPhpExtension('pcntl')]
+    public function test_a_worker_stopped_by_the_time_limit_is_ignored_once_it_is_replaced(): void
+    {
+        $this->release('v1');
+        $worker = $this->startWorker();
+        $this->work($worker, timeout: 120);
+        $this->travel(100)->seconds();
+        $this->deploy('v2');
+        $this->requestRestart();
+        $this->travel(20)->seconds();
+        $worker->timedOut();
+        $replacement = $this->startWorker();
+        $this->assertTrue($this->report()['passes']);
+
+        $this->travel(61)->seconds();
+        $this->loop($replacement);
+
+        $this->assertSame(['current'], $this->states($this->report()));
+    }
+
+    public function test_a_worker_that_stops_after_a_job_is_forgotten(): void
+    {
+        $this->work($this->startWorker());
+        event(new WorkerStopping(12));
+
+        $this->assertSame(0, DB::table('deploy_watch_processes')->count());
     }
 
     #[RequiresPhpExtension('pcntl')]
@@ -267,6 +404,19 @@ class HardeningTest extends TestCase
         $this->assertNotContains('unexpected_deployment', $this->codes($this->report(['version' => $version])));
     }
 
+    public function test_a_server_name_that_grows_in_lowercase_still_fits(): void
+    {
+        $this->onServer(str_repeat('İ', 150));
+        $this->deploy('v1');
+        $this->requestRestart();
+        $this->startWorker();
+
+        $report = $this->report();
+
+        $this->assertSame(['current'], $this->states($report));
+        $this->assertSame(150, mb_strlen($report['processes'][0]['server']));
+    }
+
     public function test_printed_values_cannot_change_the_output(): void
     {
         $this->deploy("<fg=green>v9</>\e]0;x\x07\nsecond");
@@ -329,10 +479,10 @@ class HardeningTest extends TestCase
         $this->breakStorageDuring(function () {
             Artisan::call('deploy-watch:start', ['version' => 'secret-version']);
             $short = Artisan::output();
-            Artisan::call('deploy-watch:start', ['version' => 'secret-version', '-v' => true]);
-            $long = Artisan::output();
             Artisan::call('deploy-watch:check', ['--json' => true]);
             $report = json_decode(Artisan::output(), true);
+            Artisan::call('deploy-watch:start', ['version' => 'secret-version', '-v' => true]);
+            $long = Artisan::output();
 
             $this->assertStringContainsString('QueryException', $short);
             $this->assertStringNotContainsString('select', $short);
