@@ -49,9 +49,8 @@ class Inspector
 
     private function targets(array $servers, string $home, Collection $deployments): Collection
     {
-        return $servers === []
-            ? collect([$home => $this->deploymentsFor($home, $deployments)->first()])
-            : collect($servers)->mapWithKeys(fn (string $server) => [$server => $deployments->whereStrict('server', $server)->first()]);
+        return collect($servers ?: [$home])
+            ->mapWithKeys(fn (string $server) => [$server => $deployments->whereStrict('server', $server)->first()]);
     }
 
     private function isGone(object $row, Collection $rows, Collection $deployments, int $now): bool

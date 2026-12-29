@@ -22,6 +22,8 @@ return [
 
     'heartbeat_seconds' => (int) env('DEPLOY_WATCH_HEARTBEAT', 15),
 
+    'write_timeout_seconds' => (int) env('DEPLOY_WATCH_WRITE_TIMEOUT', 2),
+
     'silent_after_seconds' => (int) env('DEPLOY_WATCH_SILENT_AFTER', 60),
 
     'grace_seconds' => (int) env('DEPLOY_WATCH_GRACE', 300),

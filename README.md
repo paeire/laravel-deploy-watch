@@ -10,7 +10,7 @@ gives you one command that fails when they do not match and tells you why.
 ## Requirements
 
 - PHP 8.3+
-- Laravel 12 or 13 (Laravel 12 supports PHP up to 8.5)
+- Laravel 12.18 or later, or Laravel 13 (Laravel 12 supports PHP up to 8.5)
 - MySQL, PostgreSQL or SQLite, shared by your servers
 - Workers started with `queue:work` or Laravel Horizon
 
@@ -43,8 +43,12 @@ php artisan deploy-watch:check "$VERSION" --wait=60 --expect=2
 
 Pass the version to `deploy-watch:check` too. It then fails when that deployment was not recorded,
 for example because the database was not available, instead of comparing the workers with the
-previous one. Pass the exact number of workers to `--expect`: it is the only way to notice a worker
-that never reports, such as one that starts from an image without this package.
+previous one. Without the version, a deployment that is still in progress is only a warning. Pass
+the exact number of workers to `--expect`: it is the only way to notice a worker that never reports,
+such as one that starts from an image without this package.
+
+The version is checked against the deployments of the current server. From any other machine, name the
+servers with `--server`.
 
 Restart the workers with `queue:restart` or `horizon:terminate` as usual. The package notices either
 command and uses that moment to tell a worker that never restarted from one that restarted with old
@@ -102,7 +106,8 @@ that is how a process manager replaces it. Use `--expect` to notice that one is 
 
 A busy worker does not report until its job ends. If it dies in the middle of a job, it is `silent`
 once the time limit of that job is over. Without a time limit, or without the `pcntl` extension,
-`DEPLOY_WATCH_BUSY_TOLERANCE` applies.
+`DEPLOY_WATCH_BUSY_TOLERANCE` applies. A worker that Laravel stops because a job reached its time
+limit stays in the report for about a minute, until its replacement takes its place.
 
 ## How the version is resolved
 
@@ -145,6 +150,7 @@ deployment commands and leave the workers of every server compared with the late
 | `DEPLOY_WATCH_VERSION` | | Version of the code. |
 | `DEPLOY_WATCH_VERSION_FILE` | `REVISION` | File that holds the version. |
 | `DEPLOY_WATCH_HEARTBEAT` | `15` | Seconds between reports of an idle worker. |
+| `DEPLOY_WATCH_WRITE_TIMEOUT` | `2` | Seconds a worker waits for a locked table before it skips a report. `0` keeps the limits of the connection. |
 | `DEPLOY_WATCH_SILENT_AFTER` | `60` | Seconds without a report before an idle worker is silent. |
 | `DEPLOY_WATCH_GRACE` | `300` | Seconds a worker may take to finish its job after a restart. |
 | `DEPLOY_WATCH_BUSY_TOLERANCE` | `3600` | Seconds a job without a time limit may run before its worker is silent. |
@@ -158,8 +164,13 @@ Set a different tolerance for a queue with long jobs in `busy_tolerance_seconds.
 
 A report that cannot be stored is ignored, and the worker waits longer before each new attempt, up to
 5 minutes. Nothing is written while the time limit of a job is running, so a slow database does not
-make a job fail. A blocked database can still delay a worker while it waits for an answer. To limit
-that delay, set `DEPLOY_WATCH_CONNECTION` to a connection of its own with short timeouts.
+make a job fail.
+
+A worker waits at most `DEPLOY_WATCH_WRITE_TIMEOUT` seconds for a locked table. That limit does not
+cover a server that stops answering: the worker then waits as long as its connection allows, with a
+job already reserved. If that takes longer than the `retry_after` of the queue, another worker may
+run the same job too. To avoid it, set `DEPLOY_WATCH_CONNECTION` to a connection of its own with short
+timeouts.
 
 Errors are printed without the query. Add `-v` to see the details.
 

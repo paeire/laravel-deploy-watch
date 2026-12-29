@@ -6,6 +6,7 @@ use Illuminate\Console\Events\CommandFinished;
 use Illuminate\Contracts\Events\Dispatcher;
 use Illuminate\Contracts\Foundation\Application;
 use Illuminate\Queue\Events\JobPopped;
+use Illuminate\Queue\Events\JobTimedOut;
 use Illuminate\Queue\Events\Looping;
 use Illuminate\Queue\Events\WorkerStarting;
 use Illuminate\Queue\Events\WorkerStopping;
@@ -19,6 +20,7 @@ use Paeire\LaravelDeployWatch\Contracts\ResolvesVersion;
 use Paeire\LaravelDeployWatch\Support\DatabaseClock;
 use Paeire\LaravelDeployWatch\Support\RestartSignal;
 use Paeire\LaravelDeployWatch\Support\Text;
+use Paeire\LaravelDeployWatch\Support\WriteLimit;
 use Throwable;
 
 class DeployWatchServiceProvider extends ServiceProvider
@@ -63,7 +65,12 @@ class DeployWatchServiceProvider extends ServiceProvider
             $app->make(RestartSignal::class),
             $app->make(Identity::class),
             $app->version(),
+            new WriteLimit(
+                $app->make('db')->connection(config('deploy-watch.connection')),
+                $this->seconds('write_timeout_seconds', 0),
+            ),
             $this->seconds('heartbeat_seconds', 1),
+            $this->silentAfter(),
             $this->seconds('forget_processes_after_seconds', 3600),
         ));
 
@@ -71,7 +78,7 @@ class DeployWatchServiceProvider extends ServiceProvider
             $app->make(Store::class),
             $app->make(RestartSignal::class),
             array_map(fn (string $check) => $app->make($check), config('deploy-watch.checks')),
-            $this->seconds('silent_after_seconds', 2 * $this->seconds('heartbeat_seconds', 1)),
+            $this->silentAfter(),
             $this->seconds('grace_seconds', 0),
             config('deploy-watch.busy_tolerance_seconds'),
             $this->seconds('deployment_timeout_seconds', 60),
@@ -101,6 +108,9 @@ class DeployWatchServiceProvider extends ServiceProvider
         $events->listen(JobPopped::class, function (JobPopped $event): void {
             $this->reporting(fn (WorkerReporter $reporter) => $reporter->popped($event));
         });
+        $events->listen(JobTimedOut::class, function (): void {
+            $this->reporting(fn (WorkerReporter $reporter) => $reporter->timedOut());
+        });
         $events->listen(WorkerStopping::class, function (): void {
             $this->reporting(fn (WorkerReporter $reporter) => $reporter->stopping());
         });
@@ -109,6 +119,11 @@ class DeployWatchServiceProvider extends ServiceProvider
                 $this->restartRequested();
             }
         });
+    }
+
+    private function silentAfter(): int
+    {
+        return $this->seconds('silent_after_seconds', 2 * $this->seconds('heartbeat_seconds', 1));
     }
 
     private function seconds(string $key, int $minimum): int
