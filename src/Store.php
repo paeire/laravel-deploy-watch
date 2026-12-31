@@ -171,6 +171,16 @@ class Store
         $this->ownProcesses()->where('seen_at', '<', $time)->delete();
     }
 
+    public function queueNames(): array
+    {
+        return $this->ownProcesses()->whereNotNull('connection')->distinct()->get(['connection', 'name'])
+            ->groupBy('connection')
+            ->map(fn (Collection $rows) => $rows
+                ->flatMap(fn (object $row) => array_map(trim(...), explode(',', $row->name)))
+                ->filter()->unique()->values()->all())
+            ->all();
+    }
+
     public function processes(): Collection
     {
         return $this->ownProcesses()->orderBy('server')->orderBy('name')->orderBy('started_at')->orderBy('id')->get()
