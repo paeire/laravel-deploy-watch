@@ -109,6 +109,68 @@ once the time limit of that job is over. Without a time limit, or without the `p
 `DEPLOY_WATCH_BUSY_TOLERANCE` applies. A worker that Laravel stops because a job reached its time
 limit stays in the report for about a minute, until its replacement takes its place.
 
+## Checking the waiting jobs before you deploy
+
+A job that is already in the queue was stored by the old code. If you rename its class, add an
+argument to its constructor or remove an enum case, it fails as soon as a new worker picks it up.
+Run this command **with the new code, before you restart the workers**:
+
+```bash
+php artisan deploy-watch:queue
+```
+
+It exits with `1` when a waiting, delayed or reserved job could not be loaded, so your deployment can
+stop there. With releases, run it in the new directory before you switch to it. With Docker, run it
+in the new image, connected to the same queue:
+
+```bash
+docker run --rm --env-file .env your-app:new php artisan deploy-watch:queue
+```
+
+| Finding | Result |
+| --- | --- |
+| A class, listener, model, enum case or method that a job needs no longer exists | Error |
+| A constructor argument that the job was stored without, even an optional one | Error |
+| A property whose new type or visibility does not accept the stored value | Error |
+| A job that cannot be read or decrypted | Error |
+| A property that was removed, so its stored value is lost | Warning |
+| A closure, a job that is too large, or a queue that could not be checked completely | Warning |
+
+| Option | Description |
+| --- | --- |
+| `--connection=redis` | Only check that queue connection. Repeatable. |
+| `--queue=emails` | Only check that queue. Repeatable. |
+| `--ignore='App\Old\*'` | Skip those classes. Repeatable. Use `ignored_jobs` in the config to always skip them. |
+| `--limit=10000` | Maximum number of jobs to check in each queue. It starts with the oldest ones. |
+| `--strict` | Fail on warnings too. |
+| `--json` | Print the report as JSON. |
+
+By default it checks every queue of the default connection and of those that your workers reported. It
+also checks the other connections in `config/queue.php` that it can read, and it lists the ones that
+it cannot. The table shows every queue that was checked. The queues of a Redis cluster cannot be
+listed, so name them with `--queue`.
+
+A connection that your application does not use can slow the command down if its server does not
+answer. Use `--connection` to check only the ones that you use.
+
+A warning does not stop your deployment. Add `--strict` if you also want to stop when something could
+not be checked or when a value would be lost.
+
+To fix a finding, wait until those jobs finish, give the new property a default value outside the
+constructor, or keep the old class name with `class_alias` until the queue is empty.
+
+The command reads the stored data without building, changing or running any job, and it never prints
+the values inside. It loads the classes that the jobs name through your autoloader. Know its limits:
+
+- It compares the shape of each job with your code. It cannot know if the job will succeed.
+- Laravel does not store a property that has its default value when the job uses `SerializesModels`. If
+  you change that default, the jobs that are waiting take the new one, and the command cannot tell.
+- It does not compare the properties of classes that restore themselves with `__unserialize`, such as
+  Carbon.
+- Jobs that the old code adds after the check are not covered. Restart the workers soon after it.
+- SQS and Beanstalkd do not let their jobs be listed, so it warns that they were not checked. Use
+  `--strict` to fail in that case.
+
 ## How the version is resolved
 
 The first value found is used:

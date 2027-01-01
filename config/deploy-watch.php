@@ -39,6 +39,8 @@ return [
 
     'forget_processes_after_seconds' => (int) env('DEPLOY_WATCH_FORGET_AFTER', 604800),
 
+    'ignored_jobs' => [],
+
     'checks' => [
         ExpectedWorkers::class,
         WorkerVersions::class,

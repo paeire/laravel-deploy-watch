@@ -14,6 +14,7 @@ use Illuminate\Support\ServiceProvider;
 use Paeire\LaravelDeployWatch\Console\CheckCommand;
 use Paeire\LaravelDeployWatch\Console\FinishCommand;
 use Paeire\LaravelDeployWatch\Console\PruneCommand;
+use Paeire\LaravelDeployWatch\Console\QueueCommand;
 use Paeire\LaravelDeployWatch\Console\StartCommand;
 use Paeire\LaravelDeployWatch\Contracts\Clock;
 use Paeire\LaravelDeployWatch\Contracts\ResolvesVersion;
@@ -93,7 +94,7 @@ class DeployWatchServiceProvider extends ServiceProvider
 
         $this->loadMigrationsFrom(__DIR__.'/../database/migrations');
         $this->publishes([__DIR__.'/../config/deploy-watch.php' => config_path('deploy-watch.php')], 'deploy-watch-config');
-        $this->commands([StartCommand::class, FinishCommand::class, CheckCommand::class, PruneCommand::class]);
+        $this->commands([StartCommand::class, FinishCommand::class, CheckCommand::class, PruneCommand::class, QueueCommand::class]);
 
         if (! config('deploy-watch.enabled')) {
             return;
